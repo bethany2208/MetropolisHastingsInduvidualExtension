@@ -1,187 +1,233 @@
-%% Notes
-% time is y
-% year is x
-% beta ~ Normal(0, 100*I)
-% error ~ Normal(0, sigma2)
-% Standardised time = beta0 + beta1 * standardised competition year + error
+clear; close all; rng(1);
 
-%% Importing Data Set + Data Preparation
-filename = 'british_200m_freestyle.csv';
-Table = readtable(filename);
-columnsNeeded = {'time_seconds','date'};
-%validating data needed
-for k =1:numel(columnsNeeded)
-    if ~ismember(columnsNeeded{k}, Table.Properties.VariableNames)
-        error("Missing column: %s", columnsNeeded{k});
-    end
+%% Settings 
+Hlist  = [0 2 5 10 20];
+nIter  = 100000;
+burnin = 30000;
+thin   = 35;
+nChain = 3;
+
+%% Data
+Table = readtable('international_200m_freestyle_splits.xlsx');
+needed = {'split1','split2','split3','female','last50','date'};
+missing = setdiff(needed, Table.Properties.VariableNames);
+if ~isempty(missing), error("Missing column: %s", missing{1}); end
+
+Xraw = double([Table.split1, Table.split2, Table.split3, Table.female]);
+time = double(Table.last50);
+yr   = year(Table.date);
+ok   = isfinite(time) & time > 0 & isfinite(yr) & all(isfinite(Xraw),2);
+Xraw = Xraw(ok,:);  time = time(ok);  yr = yr(ok);
+
+isTest = yr == 2026;                          % testing on 2026 only
+if any(yr > 2026), error('Data after 2026 found.'); end
+
+xMean = mean(Xraw(~isTest,:));  xSD = std(Xraw(~isTest,:));
+yMean = mean(time(~isTest));    ySD = std(time(~isTest));
+if any(xSD == 0) || ySD == 0, error('Not enough variation in training data.'); end
+
+design = @(A) [ones(size(A,1),1), (A - xMean)./xSD];
+Xtr = design(Xraw(~isTest,:));
+Xte = design(Xraw(isTest,:));
+ytr = (time(~isTest) - yMean)/ySD;
+yte = time(isTest);                           
+XteRaw = Xraw(isTest,:);
+p = size(Xtr,2);
+
+%% Noise variance (from OLS) and exact linear posterior
+bOLS   = Xtr \ ytr;
+sigma2 = sum((ytr - Xtr*bOLS).^2) / (numel(ytr) - p);
+Vn     = inv(eye(p)/100 + (Xtr'*Xtr)/sigma2);
+mun    = Vn * (Xtr'*ytr/sigma2);
+L      = chol((Vn+Vn')/2, 'lower');
+
+%% Curves for the uncertainty plot: vary split3, hold splits 1 and 2 at median
+trRaw = Xraw(~isTest,:);
+grids = cell(1,2);  Xgrid = [];
+for s = 0:1
+    r  = trRaw(:,4) == s;
+    s3 = sort(trRaw(r,3));
+    g  = linspace(s3(ceil(0.02*end)), s3(floor(0.98*end)), 100)';
+    grids{s+1} = g;
+    Xgrid = [Xgrid; design([repmat(median(trRaw(r,1:2),1),100,1), g, s*ones(100,1)])];
 end
-%time in Seconds
-timeAll = double(Table.time_seconds);
-%Standardise Competition Year
-dateColumn = Table.date;
-yearAll = nan(height(Table), 1);
 
-if isdatetime(dateColumn)
-    yearAll = year(dateColumn);
-elseif isnumeric(dateColumn)
-    yearAll = dateColumn;
-else
-    dateText = string(dateColumn);
-    for i = 1:height(Table)
-        if ismissing(dateColumn(i)) || strlength(dateColumn(i)) == 0
-            continue;
+%% Run MH for each network size
+nH = numel(Hlist);
+res = struct();
+for h = 1:nH  %for each network size
+    H = Hlist(h); 
+    priorSD = [10*ones(p,1); ones(p*H,1); ones(H,1)/sqrt(max(H,1))]; %set the priors to empty matrices
+    d = numel(priorSD); 
+    nSave = floor((nIter - burnin)/thin); 
+    Fte   = zeros(size(Xte,1), nSave, nChain);    
+    Fgrid = zeros(size(Xgrid,1), nSave, nChain);
+    acc = zeros(nChain,2);
+    tStart = tic;
+
+    for c = 1:nChain
+        theta = 0.5*priorSD.*randn(d,1);
+        theta(1:p) = bOLS + 2*L*randn(p,1);
+        lp = logPost(theta, Xtr, ytr, H, priorSD, sigma2);
+        step = [2.38/sqrt(p), 0.05];              
+        batch = [0 0];  k = 0;
+
+        for i = 1:nIter
+            for block = 1:(1 + (H > 0))
+                prop = theta;
+                if block == 1
+                    prop(1:p) = theta(1:p) + step(1)*L*randn(p,1);
+                else
+                    prop(p+1:end) = theta(p+1:end) + ...
+                        step(2)*priorSD(p+1:end).*randn(d-p,1);
+                end
+                lpNew = logPost(prop, Xtr, ytr, H, priorSD, sigma2);
+                if log(rand) < lpNew - lp
+                    theta = prop;  lp = lpNew;
+                    batch(block) = batch(block) + 1;
+                    if i > burnin, acc(c,block) = acc(c,block) + 1; end
+                end
+            end
+            if mod(i,500) == 0
+                if i <= burnin, step = step .* exp(batch/500 - 0.25); end
+                batch = [0 0];
+            end
+            if i > burnin && mod(i - burnin, thin) == 0
+                k = k + 1;
+                Fte(:,k,c)   = netOut(theta, Xte, H)*ySD + yMean;
+                Fgrid(:,k,c) = netOut(theta, Xgrid, H)*ySD + yMean;
+            end
         end
-        match = regexp(char(dateColumn(i)), '(19|20)\d{2}', 'match', 'once');
-        if ~isempty(match)
-            yearAll(i) = str2double(match);
-        end
     end
+    secs = toc(tStart);
+
+    Fall = reshape(Fte, size(Xte,1), []);
+    pred = mean(Fall, 2);
+    Ynew = sort(Fall + sqrt(sigma2)*ySD*randn(size(Fall)), 2);
+    m = size(Ynew,2);
+    lo = Ynew(:, max(1,round(0.025*m)));
+    hi = Ynew(:, round(0.975*m));
+
+    pts = unique(round(linspace(1, size(Xte,1), min(20,size(Xte,1)))));
+    ess = zeros(numel(pts),1);  rhat = ess;
+    for j = 1:numel(pts)
+        chains = squeeze(Fte(pts(j),:,:));       
+        for c = 1:nChain
+            ess(j) = ess(j) + essOne(chains(:,c));
+        end
+        W = mean(var(chains));  B = nSave*var(mean(chains));
+        rhat(j) = sqrt((nSave-1)/nSave + B/(nSave*W));
+    end
+
+    res(h).pred  = pred;
+    res(h).rmse  = sqrt(mean((yte - pred).^2));
+    res(h).mae   = mean(abs(yte - pred));
+    res(h).cover = 100*mean(yte >= lo & yte <= hi);
+    res(h).acc   = 100*mean(acc,1)/(nIter - burnin);
+    if H == 0, res(h).acc(2) = NaN; end
+    res(h).essPerSec = median(ess)/secs;
+    res(h).rhat  = max(rhat);
+    res(h).trace = squeeze(Fte(pts(1),:,:));
+    res(h).grid  = reshape(Fgrid, size(Xgrid,1), []);
+    fprintf('H = %2d done in %.0f s\n', H, secs);
 end
 
-%Remove any invalid data
-valid = isfinite(timeAll) & isfinite(yearAll) & timeAll > 0;
-time = timeAll(valid);
-competitionYear = yearAll(valid);
+%% Results
+predExact = (Xte*mun)*ySD + yMean;
+fprintf('\nSampler check (H = 0): largest MH vs exact difference = %.4f s\n', ...
+    max(abs(res(1).pred - predExact)));
 
-fprintf('Usable British records: %d of %d\n', numel(time), height(Table));
-
-%% Sort data and create a Test/Train split
-[competitionYear, order] = sort(competitionYear);
-time = time(order);
-
-n =numel(time);
-trainSize = floor(0.8*n);
-
-Xyear = competitionYear(:);
-XtrainYear = Xyear(1:trainSize);
-timeTrain = time(1:trainSize);
-
-XtestYear = Xyear(trainSize+1:end);
-timeTest = time(trainSize+1:end);
-
-%% Standardise predictor and outcome (only use training data)
-xMean = mean(XtrainYear);
-xSD = std(XtrainYear);
-
-yMean = mean(timeTrain);
-ySD = std(timeTrain);
-
-if xSD == 0 || ySD == 0
-    error('The training data do not have enough variation to fit this model.');
-end
-
-
-Xtrain = (XtrainYear - xMean) / xSD;
-Xtest = (XtestYear - xMean) / xSD;
-
-yTrainZ = (timeTrain - yMean)/ySD;
-Xtrain = [ones(numel(Xtrain), 1), Xtrain];
-Xtest = [ones(numel(Xtest), 1), Xtest];
-
-%% Setting Up Bayesian Prior and estimate the common error variance
-
-m0 = [0;0];
-v0 = 100 * eye(2);
-
-betaOLS = Xtrain \ yTrainZ;
-residualsOLS = yTrainZ - Xtrain * betaOLS;
-sigma2 = sum(residualsOLS.^2) / (numel(yTrainZ) -size(Xtrain, 2));
-
-%% Bayesian Linear Regression Model
-Vn = inv(inv(v0) + (Xtrain' * Xtrain)/ sigma2)
-mun = Vn*(inv(v0) * m0 + (Xtrain' * yTrainZ) / sigma2);
-betaAnalytical = mun;
-yPredAnalyticalZ = Xtest * betaAnalytical;
-yPredAnalytical = yPredAnalyticalZ *ySD + yMean;
-%% Model 2: Bayesian Regression using Metropolis-Hastings
-
-iterations = 20000;
-burnin = 5000;
-
-beta_current = [0;0];
-
-logPosterior = @(beta) ...
-    -0.5*(beta-m0)'*(v0\(beta-m0)) ...
-    -0.5/sigma2*sum((yTrainZ-Xtrain*beta).^2);
-
-current_logpost = logPosterior(beta_current);
-
-samples = zeros(iterations,2);
-
-proposalSD = 0.15;
-
-accepted = 0;
-
-for i = 1:iterations
-
-    [beta_new, logpost_new, wasAccepted] = MH_iteration( ...
-        beta_current, current_logpost, ...
-        Xtrain, yTrainZ, m0, v0, sigma2, proposalSD);
-
-    accepted = accepted + wasAccepted;
-
-    beta_current = beta_new;
-    current_logpost = logpost_new;
-
-    samples(i,:) = beta_current';
-
-end
-
-samples = samples(burnin+1:end,:);
-beta_MH = mean(samples,1)';
-yPredMHZ = Xtest * beta_MH;
-yPredMH = yPredMHZ * ySD + yMean;
-acceptanceRate = accepted/iterations;
-
-%% 7. Compare predictive accuracy on the same test observations
-
-RMSE_Analytical = sqrt(mean((timeTest - yPredAnalytical).^2));
-MAE_Analytical = mean(abs(timeTest - yPredAnalytical));
-R2_Analytical = 1 - sum((timeTest - yPredAnalytical).^2) / ...
-    sum((timeTest - mean(timeTest)).^2);
-
-RMSE_MH = sqrt(mean((timeTest - yPredMH).^2));
-MAE_MH = mean(abs(timeTest - yPredMH));
-R2_MH = 1 - sum((timeTest - yPredMH).^2) / ...
-    sum((timeTest - mean(timeTest)).^2);
-
-Results = table( ...
-    [RMSE_Analytical; RMSE_MH], ...
-    [MAE_Analytical; MAE_MH], ...
-    [R2_Analytical; R2_MH], ...
-    'VariableNames', {'RMSE_seconds', 'MAE_seconds', 'R_squared'}, ...
-    'RowNames', {'Analytical_Bayesian', 'Metropolis_Hastings'});
-
-disp(' ');
-disp('PREDICTIVE ACCURACY ON THE HELD-OUT TEST DATA');
+acc = vertcat(res.acc);
+Results = table(Hlist', [res.rmse]', [res.mae]', [res.cover]', ...
+    acc(:,1), acc(:,2), [res.essPerSec]', [res.rhat]', ...
+    'VariableNames', {'Hidden','RMSE_s','MAE_s','Coverage95', ...
+    'AccLinear','AccNetwork','ESSperSec','MaxRhat'});
 disp(Results);
 
-fprintf('MH acceptance rate: %.1f%%\n', 100 * acceptanceRate);
+%% Plots
+show = [1 nH];                                 
+lab = arrayfun(@(H) sprintf('H = %d', H), Hlist, 'UniformOutput', false);
+lab{1} = 'Linear';
+sex = {'Men','Women'};
 
-%% Comparing Coefficients
+% 1. Predicted vs actual
+figure('Name','Predicted vs actual');
+for s = 0:1
+    subplot(1,2,s+1); hold on; grid on;
+    r = XteRaw(:,4) == s;
+    plot(yte(r), res(1).pred(r), 'bo');
+    plot(yte(r), res(nH).pred(r), 'r+');
+    lims = [min(yte(r)) max(yte(r))];
+    plot(lims, lims, 'k:');
+    xlabel('Actual last 50 m (s)'); ylabel('Predicted (s)'); title(sex{s+1});
+    legend(lab{1}, lab{nH}, 'Perfect', 'Location','best');
+end
 
-%% 9. Plot actual test results and model predictions
+% 2. Fitted curves with 95% uncertainty in the mean
+figure('Name','Uncertainty bands');
+cols = {[0 0.45 0.74], [0.85 0.33 0.1]};
+for s = 0:1
+    subplot(1,2,s+1); hold on; grid on;
+    x = grids{s+1};  rows = s*100 + (1:100);  hl = gobjects(1,2);
+    for k = 1:2
+        F = sort(res(show(k)).grid(rows,:), 2);  m = size(F,2);
+        fill([x; flipud(x)], [F(:,round(0.025*m)); flipud(F(:,round(0.975*m)))], ...
+            cols{k}, 'FaceAlpha', 0.2, 'EdgeColor', 'none');
+        hl(k) = plot(x, mean(F,2), 'Color', cols{k}, 'LineWidth', 2);
+    end
+    xlabel('Third split (s)'); ylabel('Predicted last 50 m (s)'); title(sex{s+1});
+    legend(hl, lab(show), 'Location','best');
+end
 
-figure('Name', 'British 200m Freestyle: prediction comparison');
+% 3 and 4. Trace plots and autocorrelation
+figure('Name','Mixing');
+for k = 1:2
+    tr = res(show(k)).trace;
+    subplot(2,2,k); plot(tr);
+    title([lab{show(k)} ': traces']); xlabel('Saved sample'); ylabel('Prediction (s)');
+    subplot(2,2,k+2);
+    a = acfOne(tr(:,1), 50);
+    stem(0:50, a, 'filled');
+    title([lab{show(k)} ': autocorrelation']); xlabel('Lag (saved samples)');
+end
 
-plot(XtestYear, timeTest, 'ko', 'MarkerFaceColor', 'k', ...
-    'DisplayName', 'Actual test times');
-hold on;
+% 5. Effect of network size
+figure('Name','Network size');
+vals  = {[res.rmse], [res.cover], [res.essPerSec], [res.rhat]};
+names = {'Test RMSE (s)','95% interval coverage (%)', ...
+    'Effective samples per second','Max R-hat'};
+for k = 1:4
+    subplot(2,2,k); plot(Hlist, vals{k}, 'o-', 'LineWidth', 1.5); grid on;
+    xlabel('Hidden units'); title(names{k});
+end
 
-[yearsPlot, plotOrder] = sort(XtestYear);
+%% Local functions
+function f = netOut(theta, X, H)
+    p = size(X,2);
+    f = X*theta(1:p);
+    if H > 0
+        W = reshape(theta(p+1:p+p*H), p, H);
+        v = theta(p+p*H+1:end);
+        f = f + tanh(X*W)*v;
+    end
+end
 
-analyticalPlot = yPredAnalytical(plotOrder);
-mhPlot = yPredMH(plotOrder);
+function lp = logPost(theta, X, y, H, priorSD, sigma2)
+    r = y - netOut(theta, X, H);
+    lp = -0.5*sum((theta./priorSD).^2) - 0.5*sum(r.^2)/sigma2;
+end
 
-plot(yearsPlot, analyticalPlot, 'b-', 'LineWidth', 2, ...
-    'DisplayName', 'Analytical Bayesian');
-plot(yearsPlot, mhPlot, 'r--', 'LineWidth', 2, ...
-    'DisplayName', 'Bayesian with MH');
+function a = acfOne(x, maxLag)
+    x = x - mean(x);
+    a = zeros(maxLag+1,1);
+    for k = 0:maxLag
+        a(k+1) = sum(x(1:end-k).*x(1+k:end)) / sum(x.^2);
+    end
+end
 
-xlabel('Competition year');
-ylabel('200m freestyle time (seconds)');
-title('British Women 200m Freestyle: held-out predictions');
-legend('Location', 'best');
-grid on;
-hold off;
-
+function n = essOne(x)
+    a = acfOne(x, min(500, numel(x)-1));
+    stop = find(a < 0.05, 1);
+    if isempty(stop), stop = numel(a) + 1; end
+    n = numel(x) / (1 + 2*sum(a(2:stop-1)));
+end
